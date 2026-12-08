@@ -938,6 +938,27 @@ static bool sec_ts_lpm_single_tap_dt2w(struct sec_ts_data *ts, int x, int y)
 	return false;
 }
 
+static void sec_ts_report_touch(struct input_dev *dev, bool palm)
+{
+	const struct input_mt_slot *slot;
+	unsigned int tool;
+
+	if (!dev->mt || !test_bit(ABS_MT_TOOL_TYPE, dev->absbit)) {
+		input_mt_report_slot_state(dev, MT_TOOL_FINGER, true);
+		return;
+	}
+
+	slot = &dev->mt->slots[dev->mt->slot];
+	tool = palm ? MT_TOOL_PALM : MT_TOOL_FINGER;
+	if (input_mt_is_active(slot))
+		tool = input_mt_get_value(slot, ABS_MT_TOOL_TYPE);
+	input_mt_report_slot_state(dev, tool, true);
+
+	/* Keep the tracking ID during promotion and retain PALM until release. */
+	if (palm && tool != MT_TOOL_PALM)
+		input_report_abs(dev, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
+}
+
 #define MAX_EVENT_COUNT 32
 static void sec_ts_read_event(struct sec_ts_data *ts)
 {
@@ -1247,7 +1268,7 @@ static void sec_ts_read_event(struct sec_ts_data *ts)
 						ts->sum_z_value += (unsigned int)ts->coord[t_id].z;
 
 						input_mt_slot(ts->input_dev, t_id);
-						input_mt_report_slot_state(ts->input_dev, MT_TOOL_FINGER, 1);
+						sec_ts_report_touch(ts->input_dev, ts->coord[t_id].palm);
 						input_report_key(ts->input_dev, BTN_TOUCH, 1);
 						input_report_key(ts->input_dev, BTN_TOOL_FINGER, 1);
 
@@ -1324,7 +1345,7 @@ static void sec_ts_read_event(struct sec_ts_data *ts)
 						}
 
 						input_mt_slot(ts->input_dev, t_id);
-						input_mt_report_slot_state(ts->input_dev, MT_TOOL_FINGER, 1);
+						sec_ts_report_touch(ts->input_dev, ts->coord[t_id].palm);
 						input_report_key(ts->input_dev, BTN_TOUCH, 1);
 						input_report_key(ts->input_dev, BTN_TOOL_FINGER, 1);
 
@@ -2142,6 +2163,8 @@ static void sec_ts_set_input_prop(struct sec_ts_data *ts, struct input_dev *dev,
 	input_set_abs_params(dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
 	input_set_abs_params(dev, ABS_MT_TOUCH_MINOR, 0, 255, 0, 0);
 	input_set_abs_params(dev, ABS_MT_CUSTOM, 0, 0xFFFFFFFF, 0, 0);
+	if (propbit == INPUT_PROP_DIRECT)
+		input_set_abs_params(dev, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER, MT_TOOL_PALM, 0, 0);
 	if (ts->plat_data->support_mt_pressure)
 		input_set_abs_params(dev, ABS_MT_PRESSURE, 0, 255, 0, 0);
 
