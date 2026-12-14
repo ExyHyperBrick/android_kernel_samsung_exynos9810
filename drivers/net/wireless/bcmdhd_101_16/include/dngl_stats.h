@@ -105,10 +105,9 @@ typedef struct {
 	uint32 capabilities;             /* WIFI_CAPABILITY_XXX (self) */
 	uint8 ssid[DOT11_MAX_SSID_LEN+1]; /* null terminated SSID */
 	uint8 bssid[ETHER_ADDR_LEN];     /* bssid */
-	uint8 PAD[1];
 	uint8 ap_country_str[3];         /* country string advertised by AP */
 	uint8 country_str[3];            /* country string for this association */
-	uint8 PAD[2];
+	uint8 time_slicing_duty_cycle_percent;
 } wifi_interface_info;
 
 typedef wifi_interface_info *wifi_interface_handle;

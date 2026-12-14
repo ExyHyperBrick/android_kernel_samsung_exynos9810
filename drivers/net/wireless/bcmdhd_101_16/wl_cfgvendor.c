@@ -6957,17 +6957,102 @@ static void fill_chanspec_to_channel_info(chanspec_t cur_chanspec,
 	}
 }
 
+/* Broadcom Android HAL, legacy (single-link) LSTATS reply. */
+enum {
+	ANDR_WIFI_ATTRIBUTE_NUM_RADIO = 1,
+	ANDR_WIFI_ATTRIBUTE_STATS_INFO = 2,
+};
+
+struct wl_lstats_peer {
+	wifi_peer_type type;
+	uint8 peer_mac_address[6];
+	uint32 capabilities;
+	uint16 sta_count;
+	uint16 chan_util;
+	uint8 reserved[4];
+	uint32 num_rate;
+	wifi_rate_stat_v1 rates[];
+};
+
+static int wl_cfgvendor_send_lstats(struct wiphy *wiphy,
+	const wifi_radio_stat_h *radio, const wifi_channel_stat *channels,
+	const void *iface, size_t iface_len, size_t ptr_len, const wifi_rate_stat *rates)
+{
+	const size_t tx_end = offsetof(wifi_radio_stat_h, rx_time);
+	const size_t tx_levels_len = sizeof(uint32) + ptr_len;
+	size_t len = sizeof(*radio) + tx_levels_len + iface_len;
+	struct sk_buff *skb;
+	struct nlattr *attr;
+	struct wl_lstats_peer *peer;
+	uint8 *out;
+	int i;
+
+	if (rates)
+		len += sizeof(*peer) + NUM_RATE * sizeof(wifi_rate_stat_v1);
+	if (len > WLC_IOCTL_MAXLEN ||
+	    radio->num_channels > (WLC_IOCTL_MAXLEN - len) / sizeof(*channels))
+		return -EMSGSIZE;
+	len += radio->num_channels * sizeof(*channels);
+
+	skb = cfg80211_vendor_cmd_alloc_reply_skb(wiphy,
+		nla_total_size(sizeof(uint32)) + nla_total_size(len));
+	if (!skb)
+		return -ENOMEM;
+	if (nla_put_u32(skb, ANDR_WIFI_ATTRIBUTE_NUM_RADIO, 1))
+		goto fail;
+	attr = nla_reserve(skb, ANDR_WIFI_ATTRIBUTE_STATS_INFO, len);
+	if (!attr)
+		goto fail;
+
+	/* Leave num_tx_levels and the HAL's pointer slot zero on both ABIs. */
+	out = nla_data(attr);
+	memset(out, 0, len);
+	memcpy(out, radio, tx_end);
+	out += tx_end + tx_levels_len;
+	memcpy(out, &radio->rx_time, sizeof(*radio) - tx_end);
+	out += sizeof(*radio) - tx_end;
+	memcpy(out, channels, radio->num_channels * sizeof(*channels));
+	out += radio->num_channels * sizeof(*channels);
+	memcpy(out, iface, iface_len);
+	if (!rates)
+		return cfg80211_vendor_cmd_reply(skb);
+
+	peer = (struct wl_lstats_peer *)(out + iface_len);
+	peer->num_rate = NUM_RATE;
+	for (i = 0; i < NUM_RATE; i++) {
+		const wifi_rate_stat *src = &rates[i];
+		wifi_rate_stat_v1 *dst = &peer->rates[i];
+
+		dst->rate.preamble = src->rate.preamble;
+		dst->rate.nss = src->rate.nss;
+		dst->rate.bw = src->rate.bw;
+		dst->rate.rateMcsIdx = src->rate.rateMcsIdx;
+		dst->rate.bitrate = src->rate.bitrate;
+		dst->tx_mpdu = src->tx_mpdu;
+		dst->rx_mpdu = src->rx_mpdu;
+		dst->mpdu_lost = src->mpdu_lost;
+		dst->retries = src->retries;
+		dst->retries_short = src->retries_short;
+		dst->retries_long = src->retries_long;
+	}
+	return cfg80211_vendor_cmd_reply(skb);
+
+fail:
+	kfree_skb(skb);
+	return -EMSGSIZE;
+}
+
 static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 	struct wireless_dev *wdev, const void  *data, int len)
 {
-	static char iovar_buf[WLC_IOCTL_MAXLEN];
+	static char iovar_buf[WLC_IOCTL_MAXLEN] __aligned(4);
 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
-	int err = 0, ret = 0, i;
+	int err = 0, i;
 	wifi_radio_stat *radio;
-	wifi_radio_stat_h radio_h;
+	wifi_radio_stat_h radio_h = { 0 };
 	wifi_channel_stat *chan_stats = NULL;
-	uint chan_stats_size = 0;
 #ifdef CHAN_STATS_SUPPORT
+	uint chan_stats_size = 0;
 	wifi_channel_stat *all_chan_stats = NULL;
 	cca_congest_ext_channel_req_v2_t *per_chspec_stats = NULL;
 	uint per_chspec_stats_size = 0;
@@ -6982,11 +7067,7 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 #endif /* CHAN_STATS_SUPPORT  */
 	const wl_cnt_wlc_t *wlc_cnt;
 	scb_val_t scbval;
-	char *output = NULL;
-	char *outdata = NULL;
-	wifi_rate_stat_v1 *p_wifi_rate_stat_v1 = NULL;
-	wifi_rate_stat *p_wifi_rate_stat = NULL;
-	uint total_len = 0;
+	const wifi_rate_stat *rates = NULL;
 	uint32 rxbeaconmbss;
 	wlc_rev_info_t revinfo;
 	wl_if_stats_t *if_stats = NULL;
@@ -6996,14 +7077,19 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 	wl_pwr_scan_stats_t scan_stats;
 	int scan_time_len;
 	uint32 tot_pno_dur = 0;
-	wifi_channel_stat cur_channel_stat;
+	wifi_channel_stat cur_channel_stat = { 0 };
 	cca_congest_channel_req_t *cca_result;
 	cca_congest_channel_req_t cca_req;
 	uint32 cca_busy_time = 0;
 	int cur_chansp, cur_band;
 	chanspec_t cur_chanspec;
 
+	const void *iface_data;
+	size_t iface_len = offsetof(wifi_iface_stat, peer_info);
+	size_t ptr_len = sizeof(void *);
 	COMPAT_STRUCT_IFACE(wifi_iface_stat, iface);
+
+	iface_data = &iface;
 
 	WL_TRACE(("%s: Enter \n", __func__));
 	RETURN_EIO_IF_NOT_UP(cfg);
@@ -7018,15 +7104,7 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 		goto exit;
 	}
 
-	outdata = (void *)MALLOCZ(cfg->osh, WLC_IOCTL_MAXLEN);
-	if (outdata == NULL) {
-		WL_ERR(("outdata alloc failed\n"));
-		return BCME_NOMEM;
-	}
-
 	bzero(&scbval, sizeof(scb_val_t));
-	bzero(outdata, WLC_IOCTL_MAXLEN);
-	output = outdata;
 
 	err = wldev_iovar_getbuf(bcmcfg_to_prmry_ndev(cfg), "radiostat", NULL, 0,
 		iovar_buf, WLC_IOCTL_MAXLEN, NULL);
@@ -7034,26 +7112,28 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 		WL_ERR(("error (%d) - size = %zu\n", err, sizeof(wifi_radio_stat)));
 		goto exit;
 	}
-	radio = (wifi_radio_stat *)iovar_buf;
-
-	bzero(&radio_h, sizeof(wifi_radio_stat_h));
-	radio_h.on_time = radio->on_time;
-	radio_h.tx_time = radio->tx_time;
-	radio_h.rx_time = radio->rx_time;
-	radio_h.on_time_scan = radio->on_time_scan;
-	radio_h.on_time_nbd = radio->on_time_nbd;
-	radio_h.on_time_gscan = radio->on_time_gscan;
-	radio_h.on_time_roam_scan = radio->on_time_roam_scan;
-	radio_h.on_time_pno_scan = radio->on_time_pno_scan;
-	radio_h.on_time_hs20 = radio->on_time_hs20;
-	radio_h.num_channels = NUM_PEER;
+	if (err == BCME_OK) {
+		radio = (wifi_radio_stat *)iovar_buf;
+		radio_h.on_time = radio->on_time;
+		radio_h.tx_time = radio->tx_time;
+		radio_h.rx_time = radio->rx_time;
+		radio_h.on_time_scan = radio->on_time_scan;
+		radio_h.on_time_nbd = radio->on_time_nbd;
+		radio_h.on_time_gscan = radio->on_time_gscan;
+		radio_h.on_time_roam_scan = radio->on_time_roam_scan;
+		radio_h.on_time_pno_scan = radio->on_time_pno_scan;
+		radio_h.on_time_hs20 = radio->on_time_hs20;
+	}
+	radio_h.num_channels = 1;
 
 	scan_query.length = 1;
 	scan_query.type[0] = WL_PWRSTATS_TYPE_SCAN;
 
 	err = wldev_iovar_getbuf(bcmcfg_to_prmry_ndev(cfg), "pwrstats", &scan_query,
 		sizeof(scan_query), iovar_buf, WLC_IOCTL_MAXLEN, NULL);
-	if (err != BCME_OK && err != BCME_UNSUPPORTED) {
+	if (err == BCME_UNSUPPORTED)
+		goto get_channel;
+	if (err != BCME_OK) {
 		WL_ERR(("error (%d) - size = %zu\n", err, sizeof(wl_pwrstats_t)));
 		goto exit;
 	}
@@ -7068,14 +7148,14 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 
 	scan_time_len = dtoh16(((uint16 *)pwrstats->data)[1]);
 
-	if (scan_time_len < sizeof(wl_pwr_scan_stats_t)) {
+	if (scan_time_len < (int)sizeof(scan_stats)) {
 		WL_ERR(("WL_PWRSTATS_TYPE_SCAN IOVAR info short len :  %d < %d\n",
 			scan_time_len, (int)sizeof(wl_pwr_scan_stats_t)));
 		err = BCME_ERROR;
 		goto exit;
 	}
 
-	(void) memcpy_s(&scan_stats, sizeof(wl_pwr_scan_stats_t), pwrstats->data, scan_time_len);
+	memcpy(&scan_stats, pwrstats->data, sizeof(scan_stats));
 
 	/* wl_pwr_scan_stats structure has the array of pno_scans.
 	 * scan_data_t pno_scans[8];
@@ -7111,6 +7191,7 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 		tot_pno_dur,
 		dtoh32(scan_stats.other_scans.dur)));
 
+get_channel:
 	err = wldev_iovar_getint(bcmcfg_to_prmry_ndev(cfg), "chanspec", (int*)&cur_chansp);
 	if (err != BCME_OK) {
 		WL_ERR(("error (%d) \n", err));
@@ -7134,7 +7215,6 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 		cur_channel_stat.channel.center_freq0,
 		cur_channel_stat.channel.center_freq1));
 
-	chan_stats_size = sizeof(wifi_channel_stat);
 	chan_stats = &cur_channel_stat;
 
 #ifdef CHAN_STATS_SUPPORT
@@ -7287,29 +7367,15 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 				dtoh32(cca_result->secs[0].congest_obss),
 				dtoh32(cca_result->secs[0].interference)));
 		} else {
-			WL_ERR(("cca_get_stats is unsupported \n"));
+			/* Unknown channel utilization must not look like 0% busy. */
+			radio_h.num_channels = 0;
 		}
 
-		/* If cca_get_stats is unsupported, cca_busy_time has zero value as initial value */
 		cur_channel_stat.cca_busy_time = cca_busy_time;
 	}
 
-	ret = memcpy_s(output, WLC_IOCTL_MAXLEN, &radio_h, sizeof(wifi_radio_stat_h));
-	if (ret) {
-		WL_ERR(("Failed to copy wifi_radio_stat_h: %d\n", ret));
-		goto exit;
-	}
-	output += sizeof(wifi_radio_stat_h);
-
-	ret = memcpy_s(output, (WLC_IOCTL_MAXLEN - sizeof(wifi_radio_stat_h)),
-		chan_stats, chan_stats_size);
-	if (ret) {
-		WL_ERR(("Failed to copy wifi_channel_stat: %d\n", ret));
-		goto exit;
-	}
-	output += chan_stats_size;
-
 	COMPAT_BZERO_IFACE(wifi_iface_stat, iface);
+	COMPAT_ASSIGN_VALUE(iface, info.time_slicing_duty_cycle_percent, 100);
 	COMPAT_ASSIGN_VALUE(iface, ac[WIFI_AC_VO].ac, WIFI_AC_VO);
 	COMPAT_ASSIGN_VALUE(iface, ac[WIFI_AC_VI].ac, WIFI_AC_VI);
 	COMPAT_ASSIGN_VALUE(iface, ac[WIFI_AC_BE].ac, WIFI_AC_BE);
@@ -7393,10 +7459,6 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 
 	COMPAT_ASSIGN_VALUE(iface, beacon_rx, rxbeaconmbss);
 	COMPAT_ASSIGN_VALUE(iface, rssi_mgmt, scbval.val);
-	COMPAT_ASSIGN_VALUE(iface, num_peers, NUM_PEER);
-	COMPAT_ASSIGN_VALUE(iface, peer_info->num_rate, NUM_RATE);
-
-	COMPAT_MEMCOPY_IFACE(output, total_len, wifi_iface_stat, iface, wifi_rate_stat);
 
 	err = wldev_iovar_getbuf(bcmcfg_to_prmry_ndev(cfg), "ratestat", NULL, 0,
 		iovar_buf, WLC_IOCTL_MAXLEN, NULL);
@@ -7404,45 +7466,23 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 		WL_ERR(("error (%d) - size = %zu\n", err, NUM_RATE*sizeof(wifi_rate_stat)));
 		goto exit;
 	}
-	for (i = 0; i < NUM_RATE; i++) {
-		p_wifi_rate_stat =
-			(wifi_rate_stat *)(iovar_buf + i*sizeof(wifi_rate_stat));
-		p_wifi_rate_stat_v1 = (wifi_rate_stat_v1 *)output;
-		p_wifi_rate_stat_v1->rate.preamble = p_wifi_rate_stat->rate.preamble;
-		p_wifi_rate_stat_v1->rate.nss = p_wifi_rate_stat->rate.nss;
-		p_wifi_rate_stat_v1->rate.bw = p_wifi_rate_stat->rate.bw;
-		p_wifi_rate_stat_v1->rate.rateMcsIdx = p_wifi_rate_stat->rate.rateMcsIdx;
-		p_wifi_rate_stat_v1->rate.reserved = p_wifi_rate_stat->rate.reserved;
-		p_wifi_rate_stat_v1->rate.bitrate = p_wifi_rate_stat->rate.bitrate;
-		p_wifi_rate_stat_v1->tx_mpdu = p_wifi_rate_stat->tx_mpdu;
-		p_wifi_rate_stat_v1->rx_mpdu = p_wifi_rate_stat->rx_mpdu;
-		p_wifi_rate_stat_v1->mpdu_lost = p_wifi_rate_stat->mpdu_lost;
-		p_wifi_rate_stat_v1->retries = p_wifi_rate_stat->retries;
-		p_wifi_rate_stat_v1->retries_short = p_wifi_rate_stat->retries_short;
-		p_wifi_rate_stat_v1->retries_long = p_wifi_rate_stat->retries_long;
-		output = (char *) &(p_wifi_rate_stat_v1->retries_long);
-		output += sizeof(p_wifi_rate_stat_v1->retries_long);
+	if (err == BCME_OK) {
+		rates = (const wifi_rate_stat *)iovar_buf;
+		COMPAT_ASSIGN_VALUE(iface, num_peers, NUM_PEER);
 	}
-
-	total_len = sizeof(wifi_radio_stat_h) + chan_stats_size;
-	total_len = total_len - sizeof(wifi_peer_info) +
-		NUM_PEER * (sizeof(wifi_peer_info) - sizeof(wifi_rate_stat_v1) +
-			NUM_RATE * sizeof(wifi_rate_stat_v1));
-
-	if (total_len > WLC_IOCTL_MAXLEN) {
-		WL_ERR(("Error! total_len:%d is unexpected value\n", total_len));
-		err = BCME_BADLEN;
-		goto exit;
+#ifdef CONFIG_COMPAT
+	if (compat_task_state) {
+		iface_data = &compat_iface;
+		iface_len = offsetof(compat_wifi_iface_stat, peer_info);
+		ptr_len = sizeof(compat_uptr_t);
 	}
-	err =  wl_cfgvendor_send_cmd_reply(wiphy, outdata, total_len);
-
+#endif
+	err = wl_cfgvendor_send_lstats(wiphy, &radio_h, chan_stats,
+		iface_data, iface_len, ptr_len, rates);
 	if (unlikely(err))
 		WL_ERR(("Vendor Command reply failed ret:%d \n", err));
 
 exit:
-	if (outdata) {
-		MFREE(cfg->osh, outdata, WLC_IOCTL_MAXLEN);
-	}
 	if (if_stats) {
 		MFREE(cfg->osh, if_stats, sizeof(wl_if_stats_t));
 	}
