@@ -757,6 +757,8 @@ static void mark_oom_victim(struct task_struct *tsk)
 	 */
 	__thaw_task(tsk);
 	atomic_inc(&oom_victims);
+	if (trace_mark_victim_enabled())
+		trace_mark_victim(tsk, __kuid_val(task_uid(tsk)));
 }
 
 /**
